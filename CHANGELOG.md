@@ -2,7 +2,7 @@
 
 Changes follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.2.2] - 2026-11-30
 
 ### Fixed
 - Cisco Secure Client 5.1.21 login works again: the new `Password/OTP` and `VPN Password` prompts (without a colon)
