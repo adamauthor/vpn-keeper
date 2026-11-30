@@ -2,6 +2,17 @@
 
 Changes follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.2] - 2026-11-30
+
+### Fixed
+- Cisco Secure Client 5.1.21 login works again: the new `Password/OTP` and `VPN Password` prompts (without a colon)
+  are recognised instead of waiting until the timeout.
+- When the gateway makes Cisco update itself ("Upgrade in progress", "software update pending"), VPN Keeper waits
+  and retries every minute instead of failing.
+
+### Added
+- `--runtime-status` reports `stalledAt`: the last Cisco prompt a login stopped at (secrets and login removed).
+
 ## [1.2.1] - 2026-11-27
 
 ### Fixed

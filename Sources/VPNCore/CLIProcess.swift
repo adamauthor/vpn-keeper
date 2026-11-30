@@ -27,6 +27,7 @@ public final class CLIProcess: @unchecked Sendable {
     private let request: Request
     private let executable: URL
     private let onPhase: (@Sendable (CLIPhase) -> Void)?
+    private let onStall: (@Sendable (String) -> Void)?
     private var continuation: CheckedContinuation<CLIResult, Never>?
     private var finished = false
     private var cancelled = false
@@ -37,10 +38,14 @@ public final class CLIProcess: @unchecked Sendable {
     private var pendingEcho: Data?
     private var echoBuffer = Data()
 
-    public init(executable: URL, request: Request, onPhase: (@Sendable (CLIPhase) -> Void)? = nil) {
+    public init(
+        executable: URL, request: Request, onPhase: (@Sendable (CLIPhase) -> Void)? = nil,
+        onStall: (@Sendable (String) -> Void)? = nil
+    ) {
         self.executable = executable
         self.request = request
         self.onPhase = onPhase
+        self.onStall = onStall
         if case .connect(let profile, _) = request { conversation = LoginConversation(profile: profile) }
     }
 
@@ -169,6 +174,25 @@ public final class CLIProcess: @unchecked Sendable {
         } catch { finish(.failed(.unsupported)) }
     }
 
+    /// Последняя строка Cisco, на которой застрял вход, — чтобы видеть новый вид запроса без сырого журнала.
+    /// Секреты и логин вычищаются; длинные строки не отдаются.
+    private func stalledPrompt() -> String? {
+        guard
+            var line = transcript.replacingOccurrences(of: "\r", with: "\n").components(separatedBy: "\n")
+                .last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })?
+                .trimmingCharacters(in: .whitespaces), line.count <= 120
+        else { return nil }
+        if case .connect(let profile, let vault) = request {
+            var secrets = [vault.password, profile.username]
+            if let code = try? vault.token.code() { secrets.append(code) }
+            for secret in secrets where !secret.isEmpty {
+                line = line.replacingOccurrences(of: secret, with: "•••")
+            }
+        }
+        line = line.replacingOccurrences(of: #"\d{6,}"#, with: "•••", options: .regularExpression)
+        return line
+    }
+
     private func removeExpectedEcho(_ data: Data) -> Data {
         guard let expected = pendingEcho else { return data }
         echoBuffer.append(data)
@@ -220,6 +244,9 @@ public final class CLIProcess: @unchecked Sendable {
             queue.asyncAfter(deadline: .now() + 2) {
                 if child.isRunning { _ = Darwin.kill(child.processIdentifier, SIGKILL) }
             }
+        }
+        if result == .failed(.timeout) || result == .failed(.unsupported), let stall = stalledPrompt() {
+            onStall?(stall)
         }
         // No raw transcript survives completion, including echoed responses.
         transcript = ""

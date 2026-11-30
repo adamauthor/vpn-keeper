@@ -23,6 +23,28 @@ struct ConversationTests {
         checkEqual(c.receive("\n>> state: Connected\n"), .connected)
     }
 
+    @Test func testCisco5121PromptsWithoutColon() {
+        var c = LoginConversation(profile: profile())
+        checkEqual(c.receive("Group: [Staff VPN] "), .send(.group("Staff VPN")))
+        checkEqual(c.receive("Username: [alice] "), .send(.username))
+        checkEqual(c.receive("alice\r\nPassword/OTP "), .send(.otp))
+        checkEqual(c.receive("VPN Password "), .send(.password))
+        checkEqual(c.receive("\n>> state: Connected\n"), .connected)
+        var repeated = LoginConversation(profile: profile())
+        checkEqual(repeated.receive("Password/OTP "), .send(.otp))
+        checkEqual(repeated.receive("Password/OTP "), .fail(.authentication))
+    }
+
+    @Test func testCiscoSelfUpdateIsRetriedNotFatal() {
+        for text in [
+            ">> notice: Downloading Cisco Secure Client...", "Exiting.  Upgrade in progress.",
+            ">> state: Disconnected (software update pending)",
+        ] {
+            checkEqual(CLIText.failure(text), .updating)
+        }
+        checkTrue(VPNFailure.updating.retryable)
+    }
+
     @Test func testOtherModes() {
         for (mode, expected) in [
             (AuthMode.passwordThenOTP, LoginConversation.Field.password), (.passwordPlusOTP, .passwordPlusOTP),
