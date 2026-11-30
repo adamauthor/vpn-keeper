@@ -523,7 +523,13 @@ final class KeeperModel: ObservableObject {
         guard failure != .cancelled else { return }
         lastFailure = failure.rawValue
         connected = false
-        if failure.retryable {
+        if failure == .updating {
+            // Обновление занимает минуту-другую; ждём ровно и не наращиваем паузы, как при сетевых сбоях.
+            retryAt = Date().addingTimeInterval(60)
+            state = "Cisco обновляется · повтор через 60 сек."
+            detail = failure.message
+            log("Cisco обновляется; повтор через 60 сек.")
+        } else if failure.retryable {
             let delay = retry.nextDelay()
             retryAt = Date().addingTimeInterval(delay)
             state = "Повтор через \(Int(delay)) сек."

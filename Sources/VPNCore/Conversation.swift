@@ -2,7 +2,7 @@ import Foundation
 
 public enum VPNFailure: String, Error, Equatable {
     case authentication, certificate, banner, group, unsupported, signing, service, clientBusy, network, timeout,
-        cancelled
+        updating, cancelled
     public var message: String {
         switch self {
         case .authentication:
@@ -23,10 +23,15 @@ public enum VPNFailure: String, Error, Equatable {
                 "Графический Cisco Secure Client удерживает управление подключением. Завершите его через меню Cisco → Quit и повторите подключение. Сервис Cisco должен продолжать работать."
         case .network: return "Не удалось установить VPN. Проверьте сеть и доступность сервера."
         case .timeout: return "Cisco не завершил операцию за отведённое время."
+        case .updating:
+            return
+                "Cisco Secure Client обновляется по требованию сервера. VPN Keeper дождётся обновления и подключится сам."
         case .cancelled: return "Операция остановлена."
         }
     }
-    public var retryable: Bool { self == .network || self == .timeout || self == .service || self == .clientBusy }
+    public var retryable: Bool {
+        self == .network || self == .timeout || self == .service || self == .clientBusy || self == .updating
+    }
 }
 
 public enum VPNState: Equatable { case connected, disconnected, connecting, reconnecting, unknown }
@@ -50,6 +55,14 @@ public enum CLIText {
     public static func failure(_ text: String) -> VPNFailure? {
         let t = text.lowercased()
         if t.contains("code signing requirements") { return .signing }
+        // Сервер потребовал новую версию: Cisco сам скачивает и ставит её (web deploy), CLI при этом выходит.
+        if [
+            "upgrade in progress", "software update pending", "stopped for upgrade", "downloading cisco secure client",
+            "running cisco secure client - downloader", "downloader has detected that updates are available",
+            "downloader is currently performing updates",
+        ].contains(where: t.contains) {
+            return .updating
+        }
         if t.contains("another cisco secure client application acquired")
             || t.contains("another anyconnect application acquired")
         {
@@ -94,6 +107,11 @@ public struct LoginConversation {
     private var sent: Set<String> = []
     private let profile: VPNProfile
     public init(profile: VPNProfile) { self.profile = profile }
+
+    /// «Password:», а с Cisco 5.1.21 — «Password/OTP » без двоеточия (то же для «Second Password»).
+    static let primaryPrompt = #"^(?:vpn>\s*)?password(?:\s*/\s*(?:otp|passcode))?\s*:?\s*$"#
+    static let secondaryPrompt =
+        #"^(?:vpn>\s*)?(?:second|secondary)\s+password(?:\s*/\s*(?:otp|passcode))?\s*:?\s*$"#
 
     /// Incremental parser: a prompt may arrive without a newline, or split across reads.
     public mutating func receive(_ chunk: String) -> Action? {
@@ -142,9 +160,7 @@ public struct LoginConversation {
         {
             key = "username"
             field = .username
-        } else if lower.range(of: #"^(?:vpn>\s*)?(?:second|secondary)\s+password\s*:\s*$"#, options: .regularExpression)
-            != nil
-        {
+        } else if lower.range(of: Self.secondaryPrompt, options: .regularExpression) != nil {
             key = "secondary"
             guard sent.contains("primary") else { return .fail(.unsupported) }
             switch profile.authMode {
@@ -152,7 +168,7 @@ public struct LoginConversation {
             case .passwordThenOTP: field = .otp
             default: return .fail(.unsupported)
             }
-        } else if lower.range(of: #"^(?:vpn>\s*)?password\s*:\s*$"#, options: .regularExpression) != nil {
+        } else if lower.range(of: Self.primaryPrompt, options: .regularExpression) != nil {
             key = "primary"
             switch profile.authMode {
             case .otpThenPassword, .otpOnly: field = .otp
