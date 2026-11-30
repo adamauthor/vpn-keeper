@@ -108,10 +108,10 @@ public struct LoginConversation {
     private let profile: VPNProfile
     public init(profile: VPNProfile) { self.profile = profile }
 
-    /// «Password:», а с Cisco 5.1.21 — «Password/OTP » без двоеточия (то же для «Second Password»).
+    /// «Password:», а с Cisco 5.1.21 — «Password/OTP » без двоеточия; второй шаг — «Second Password:» или «VPN Password».
     static let primaryPrompt = #"^(?:vpn>\s*)?password(?:\s*/\s*(?:otp|passcode))?\s*:?\s*$"#
     static let secondaryPrompt =
-        #"^(?:vpn>\s*)?(?:second|secondary)\s+password(?:\s*/\s*(?:otp|passcode))?\s*:?\s*$"#
+        #"^(?:vpn>\s*)?(?:second|secondary|vpn)\s+password(?:\s*/\s*(?:otp|passcode))?\s*:?\s*$"#
 
     /// Incremental parser: a prompt may arrive without a newline, or split across reads.
     public mutating func receive(_ chunk: String) -> Action? {

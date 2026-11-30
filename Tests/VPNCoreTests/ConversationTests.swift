@@ -28,7 +28,7 @@ struct ConversationTests {
         checkEqual(c.receive("Group: [Staff VPN] "), .send(.group("Staff VPN")))
         checkEqual(c.receive("Username: [alice] "), .send(.username))
         checkEqual(c.receive("alice\r\nPassword/OTP "), .send(.otp))
-        checkEqual(c.receive("Second Password/OTP "), .send(.password))
+        checkEqual(c.receive("VPN Password "), .send(.password))
         checkEqual(c.receive("\n>> state: Connected\n"), .connected)
         var repeated = LoginConversation(profile: profile())
         checkEqual(repeated.receive("Password/OTP "), .send(.otp))

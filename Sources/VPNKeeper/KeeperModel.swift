@@ -48,6 +48,7 @@ final class KeeperModel: ObservableObject {
     private var savedProfile: VPNProfile?
     private var statusSubscription: AnyCancellable?
     private var lastConnectTrace: [String] = []
+    private var lastStall: String?
     private var lastFailure: String?
     private var lastAttempt: Date?
     private var busySince: Date?
@@ -268,6 +269,7 @@ final class KeeperModel: ObservableObject {
         ]
         if let holdUntil { status["holdUntil"] = ISO8601DateFormatter().string(from: holdUntil) }
         if let lastFailure { status["lastFailure"] = lastFailure }
+        if let lastStall { status["stalledAt"] = lastStall }
         if let lastAttempt { status["lastAttempt"] = ISO8601DateFormatter().string(from: lastAttempt) }
         if let retryAt { status["retryAt"] = ISO8601DateFormatter().string(from: retryAt) }
         if let data = try? JSONSerialization.data(withJSONObject: status, options: [.sortedKeys]) {
@@ -492,6 +494,7 @@ final class KeeperModel: ObservableObject {
         if case .connect = request {
             connecting = true
             lastConnectTrace = []
+            lastStall = nil
             lastAttempt = Date()
             lastFailure = nil
         } else {
@@ -503,6 +506,13 @@ final class KeeperModel: ObservableObject {
                 guard connecting else { return }
                 Task { @MainActor in
                     self?.lastConnectTrace.append(phase.rawValue)
+                    self?.publishRuntime()
+                }
+            },
+            onStall: { [weak self] prompt in
+                Task { @MainActor in
+                    self?.lastStall = prompt
+                    self?.log("Cisco ждёт: " + prompt)
                     self?.publishRuntime()
                 }
             })
