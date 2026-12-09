@@ -13,4 +13,11 @@ mkdir -p "$destination"
 archive="$destination/VPN-Keeper-$version-$architecture.zip"
 ditto --norsrc --noextattr -c -k --keepParent "$app_path" "$archive"
 (cd "$destination" && shasum -a 256 "$(basename "$archive")" > "$(basename "$archive").sha256")
+# In-app updates install only archives signed with the release key (Ed25519, see UpdatePublicKey).
+if [[ -n "${VPNKEEPER_UPDATE_KEY:-}" ]]; then
+  swift "$project_dir/Scripts/UpdateSign.swift" sign "$archive"
+elif [[ "${VPNKEEPER_REQUIRE_UPDATE_SIGNATURE:-0}" == 1 ]]; then
+  echo "VPNKEEPER_UPDATE_KEY is required for a release" >&2
+  exit 1
+fi
 echo "Packaged: $archive"

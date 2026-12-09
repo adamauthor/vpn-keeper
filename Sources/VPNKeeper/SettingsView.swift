@@ -6,6 +6,7 @@ import VPNCore
 
 struct SettingsView: View {
     @ObservedObject var model: KeeperModel
+    @ObservedObject var updater: Updater
     @State private var resetting = false
     @State private var dropTargeted = false
     @FocusState private var passwordFocused: Bool
@@ -142,6 +143,8 @@ struct SettingsView: View {
                     }
 
                     ScheduleBox(model: model)
+
+                    UpdateBox(updater: updater)
 
                     DisclosureGroup("Диагностика и события") {
                         VStack(alignment: .leading, spacing: 10) {
@@ -304,6 +307,45 @@ struct ScheduleBox: View {
             } catch {
                 message = error.localizedDescription
             }
+        }
+    }
+}
+
+struct UpdateBox: View {
+    @ObservedObject var updater: Updater
+
+    var body: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Версия \(updater.currentVersion?.description ?? "dev")").font(.callout.weight(.medium))
+                    Text(updater.statusText).font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                Toggle("Устанавливать обновления автоматически", isOn: $updater.autoInstall)
+                HStack {
+                    if let version = updater.readyVersion {
+                        Button("Установить \(version) и перезапустить") { updater.install() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    Button("Проверить обновления") { updater.check() }
+                        .disabled(!updater.canCheck)
+                    if let last = updater.lastCheck {
+                        Text(
+                            "Проверено в "
+                                + DateFormatter.localizedString(from: last, dateStyle: .none, timeStyle: .short)
+                        )
+                        .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Text(
+                    "Обновления приходят из релизов на GitHub раз в 6 часов. Ставятся только архивы с подписью разработчика; VPN при перезапуске не отключается."
+                )
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }.padding(12)
+        } label: {
+            Label("Обновления", systemImage: "arrow.down.circle").font(.headline)
         }
     }
 }

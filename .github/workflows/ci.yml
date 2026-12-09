@@ -46,17 +46,52 @@ jobs:
       - name: Test
         run: bash Scripts/test.sh
       - name: Lint Swift
-        run: xcrun swift-format lint --strict --recursive Sources Tests Package.swift Scripts/Icon.swift
+        run: xcrun swift-format lint --strict --recursive Sources Tests Package.swift Scripts/Icon.swift Scripts/UpdateSign.swift
+      # Releases are signed with the long-lived "VPN Keeper Release" certificate: the Keychain grant and in-app
+      # updates rely on every version having the same signer. Pull requests without the secret build ad-hoc.
+      - name: Import signing certificate
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'push'
+        shell: bash
+        env:
+          CODESIGN_P12_BASE64: ${{ secrets.CODESIGN_P12_BASE64 }}
+          CODESIGN_P12_PASSWORD: ${{ secrets.CODESIGN_P12_PASSWORD }}
+        run: |
+          if [[ -z "$CODESIGN_P12_BASE64" ]]; then
+            [[ "$GITHUB_REF" != refs/tags/* ]] || { echo "Signing certificate secret is required for a release" >&2; exit 1; }
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          keychain_password="$(uuidgen)"
+          printf '%s' "$CODESIGN_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/release.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/release.p12" -k "$keychain" -P "$CODESIGN_P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/release.p12"
+          echo "VPNKEEPER_SIGN_IDENTITY=VPN Keeper Release" >> "$GITHUB_ENV"
       - name: Build
         run: bash Scripts/build.sh
       - name: Package and verify
+        env:
+          VPNKEEPER_UPDATE_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.UPDATE_SIGNING_KEY || '' }}
+          VPNKEEPER_REQUIRE_UPDATE_SIGNATURE: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
         run: bash Scripts/package.sh "dist/VPN Keeper.app" dist
+      - name: Check release signer
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          requirement="$(codesign -d -r- "dist/VPN Keeper.app" 2>&1 | grep designated)"
+          [[ "$requirement" == *'certificate leaf = H"b2ffa979a8a81e19c90f4a8cf4e6d6f55ad911b5"'* ]] || {
+            echo "Release is not signed with the VPN Keeper Release certificate: $requirement" >&2; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: VPNKeeper-${{ matrix.arch }}
           path: |
             dist/*.zip
             dist/*.sha256
+            dist/*.sig
           if-no-files-found: error
           retention-days: 14
 
@@ -85,9 +120,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/*.zip dist/*.sha256 --clobber
+            gh release upload "$GITHUB_REF_NAME" dist/*.zip dist/*.sha256 dist/*.sig --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.sha256 \
+            gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.sha256 dist/*.sig \
               --verify-tag --title "VPN Keeper ${GITHUB_REF_NAME#v}" \
               --notes-file "${RUNNER_TEMP}/release-notes.md"
           fi

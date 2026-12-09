@@ -216,6 +216,25 @@ final class KeeperModel: ObservableObject {
             bySettingHour: schedule.endMinutes / 60, minute: schedule.endMinutes % 60, second: 0, of: Date())
     }
 
+    /// После обновления: показать запрос связки ключей сразу и снять блокировку, если её поставила недоступная связка.
+    func confirmKeychainAccess(afterUpdateFrom previous: String) {
+        guard hasSavedCredentials else { return }
+        do {
+            _ = try KeychainStore.load(interactive: true)
+            if automaticBlocked && !defaults.bool(forKey: "blockedFatal") {
+                automaticBlocked = false
+                defaults.set(false, forKey: "automaticBlocked")
+                retry.reset()
+            }
+            nextProbe = .distantPast
+            log("Обновление с \(previous): доступ к связке ключей подтверждён")
+        } catch {
+            detail =
+                "VPN Keeper обновился. Разрешите доступ к связке ключей: нажмите «Подключить» и выберите «Разрешить всегда»."
+            log("Обновление с \(previous): доступ к связке ключей не получен")
+        }
+    }
+
     func setWidgetVisible(_ visible: Bool) {
         widgetVisible = visible
         defaults.set(visible, forKey: "widgetVisible")
