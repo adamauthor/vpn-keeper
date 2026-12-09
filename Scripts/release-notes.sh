@@ -13,11 +13,13 @@ cat <<'NOTES'
 
 ### Install
 
-Choose `arm64` for Apple Silicon or `x86_64` for Intel, extract the ZIP, and move **VPN Keeper.app** to Applications. macOS 13+ and Cisco Secure Client / AnyConnect are required.
+Already on 1.3.0 or newer? VPN Keeper installs this update by itself (Settings → Updates).
 
-These builds are ad-hoc signed, without Apple Developer ID or notarization. Keep macOS protections enabled. See the repository's building guide if you need Developer ID distribution.
+First install, or updating from 1.2.x: choose `arm64` for Apple Silicon or `x86_64` for Intel, extract the ZIP, and move **VPN Keeper.app** to Applications. macOS 13+ and Cisco Secure Client / AnyConnect are required.
 
-Choose **Always Allow** in the Keychain prompt. Normal restarts reuse that grant; an ad-hoc rebuild may require it again.
+Builds are signed with the project's own "VPN Keeper Release" certificate, without Apple Developer ID or notarization: on first launch open the app from Finder with right-click → Open. Keep macOS protections enabled.
 
-All release assets are built in CI. They contain no user profiles, QR exports, passwords, or Keychain data. `.sha256` files provide download integrity checks.
+Choose **Always Allow** in the Keychain prompt once. Updates keep the same signer, so the grant survives them.
+
+All release assets are built in CI. They contain no user profiles, QR exports, passwords, or Keychain data. `.sig` files are Ed25519 signatures checked by in-app updates; `.sha256` files provide download integrity checks.
 NOTES

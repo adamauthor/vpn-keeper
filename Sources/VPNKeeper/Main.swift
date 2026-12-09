@@ -29,6 +29,7 @@ enum Main {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let model = KeeperModel()
+    private let updater = Updater()
     private var statusItem: NSStatusItem!
     private var window: NSWindow?
     private var subscription: AnyCancellable?
@@ -47,6 +48,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             )
         }
         widget = DesktopWidgetController(model: model)
+        updater.canRestart = { [weak model] in !(model?.busy ?? true) }
+        updater.beforeRestart = { [weak model] in model?.shutdown() }
+        updater.start()
+        // macOS привязывает «Разрешить всегда» в связке ключей к конкретной сборке, подписанной не сертификатом Apple.
+        // Поэтому сразу после обновления спрашиваем доступ сами, пока человек за компьютером, а не при обрыве VPN.
+        if let previous = Updater.takeUpdatedFrom() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [model] in
+                model.confirmKeychainAccess(afterUpdateFrom: previous)
+            }
+        }
         if !model.hasSavedCredentials || model.pendingToken != nil { showSettings() }
     }
 
@@ -91,6 +102,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             model.widgetVisible ? "Скрыть виджет с рабочего стола" : "Показать виджет на рабочем столе",
             action: #selector(toggleWidget), to: menu)
         add("Открыть Cisco Secure Client", action: #selector(openCisco), to: menu)
+        if let version = updater.readyVersion {
+            add("Установить обновление \(version) и перезапустить", action: #selector(installUpdate), to: menu)
+        } else {
+            add("Проверить обновления", action: #selector(checkUpdates), to: menu)
+        }
         add("Выйти из VPN Keeper", action: #selector(quit), to: menu, key: "q")
     }
 
@@ -108,7 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered, defer: false)
             window.title = "VPN Keeper"
-            window.contentView = NSHostingView(rootView: SettingsView(model: model))
+            window.contentView = NSHostingView(rootView: SettingsView(model: model, updater: updater))
             window.minSize = NSSize(width: 610, height: 620)
             window.isReleasedWhenClosed = false
             window.center()
@@ -123,6 +139,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.start()
     }
     @objc private func pause() { model.pause() }
+    @objc private func checkUpdates() {
+        updater.check()
+        showSettings()
+    }
+    @objc private func installUpdate() { updater.install() }
     @objc private func toggleWidget() { model.setWidgetVisible(!model.widgetVisible) }
     @objc private func disconnect() { model.disconnect() }
     @objc private func openCisco() {

@@ -2,6 +2,20 @@
 
 Changes follow [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-10
+
+### Added
+- In-app updates: VPN Keeper checks the latest GitHub release every 6 hours, downloads the archive for its
+  architecture, verifies its Ed25519 signature and that the new app has the same code signer, then replaces itself
+  and restarts when Cisco is idle. The Cisco tunnel stays up during the restart. Settings → Updates shows the status,
+  a manual check and an option to turn automatic installation off.
+- Right after an update VPN Keeper asks for Keychain access itself, while you are at the Mac, instead of failing at
+  the next reconnect.
+
+### Changed
+- Releases are signed with the project's own long-lived "VPN Keeper Release" certificate instead of ad-hoc
+  signatures, and every archive ships with a `.sig` update signature.
+
 ## [1.2.2] - 2026-11-30
 
 ### Fixed

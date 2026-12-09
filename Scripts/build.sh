@@ -6,7 +6,15 @@ build_dir="${VPNKEEPER_BUILD_DIR:-$project_dir/.build-local}"
 app_path="${1:-$project_dir/dist/VPN Keeper.app}"
 version="$(tr -d '\r\n' < "$project_dir/VERSION")"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid VERSION" >&2; exit 1; }
+# Releases are signed with one long-lived "VPN Keeper Release" certificate, so the Keychain grant survives updates.
+# Without it (a fresh clone) the build is ad-hoc signed.
+release_identity="VPN Keeper Release"
+if [[ -z "${VPNKEEPER_SIGN_IDENTITY:-}" ]] && security find-identity -p codesigning 2>/dev/null | grep -q "\"$release_identity\""; then
+  VPNKEEPER_SIGN_IDENTITY="$release_identity"
+fi
 sign_identity="${VPNKEEPER_SIGN_IDENTITY:--}"
+update_repository="${VPNKEEPER_UPDATE_REPOSITORY:-adamauthor/vpn-keeper}"
+update_public_key="$(tr -d '\r\n' < "$project_dir/UpdatePublicKey" 2>/dev/null || true)"
 mkdir -p "$(dirname "$app_path")"
 mkdir -p "$build_dir/module-cache" "$build_dir/cache" "$build_dir/config" "$build_dir/security"
 export CLANG_MODULE_CACHE_PATH="$build_dir/module-cache"
@@ -43,6 +51,8 @@ cat > "$staging/Contents/Info.plist" <<PLIST
   <key>LSMultipleInstancesProhibited</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>VPNKeeperUpdateRepository</key><string>$update_repository</string>
+  <key>VPNKeeperUpdatePublicKey</key><string>$update_public_key</string>
 </dict></plist>
 PLIST
 swift "$project_dir/Scripts/Icon.swift" "$build_dir/AppIcon.iconset"
@@ -52,8 +62,10 @@ xattr -dr com.apple.FinderInfo "$staging" 2>/dev/null || true
 xattr -dr com.apple.ResourceFork "$staging" 2>/dev/null || true
 if [[ "$sign_identity" == '-' ]]; then
   codesign --force --sign - "$staging"
-else
+elif [[ "$sign_identity" == "Developer ID"* || "$sign_identity" == "Apple "* ]]; then
   codesign --force --sign "$sign_identity" --options runtime --timestamp "$staging"
+else
+  codesign --force --sign "$sign_identity" --options runtime --timestamp=none "$staging"
 fi
 codesign --verify --strict "$staging"
 if [[ -e "$app_path" ]]; then
