@@ -2,6 +2,15 @@
 
 Changes follow [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - 2026-12-19
+
+### Added
+- Password change: when the gateway asks for a new password, VPN Keeper opens a window for it, passes it to Cisco and
+  saves it to the Keychain only after the gateway accepts it. If the password is only about to expire, the change can
+  be postponed.
+- A refused login shows the gateway's own reason (also `serverReason` in `--runtime-status`, secrets and login
+  removed), so an expired password is no longer reported as a generic login error.
+
 ## [1.3.0] - 2026-12-10
 
 ### Added

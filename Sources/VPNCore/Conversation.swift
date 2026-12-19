@@ -2,7 +2,7 @@ import Foundation
 
 public enum VPNFailure: String, Error, Equatable {
     case authentication, certificate, banner, group, unsupported, signing, service, clientBusy, network, timeout,
-        updating, cancelled
+        updating, cancelled, passwordExpired, passwordRejected, passwordUnconfirmed, passwordChanged
     public var message: String {
         switch self {
         case .authentication:
@@ -27,10 +27,21 @@ public enum VPNFailure: String, Error, Equatable {
             return
                 "Cisco Secure Client обновляется по требованию сервера. VPN Keeper дождётся обновления и подключится сам."
         case .cancelled: return "Операция остановлена."
+        case .passwordExpired:
+            return
+                "Срок действия пароля истёк. Нажмите «Подключить», чтобы задать новый; если окно смены не появится, смените пароль в Cisco Secure Client или через поддержку."
+        case .passwordRejected:
+            return "Сервер не принял новый пароль, старый не изменён. Нажмите «Подключить» и задайте другой."
+        case .passwordUnconfirmed:
+            return
+                "Новый пароль отправлен, но сервер не подтвердил смену. Введите новый пароль в настройках и нажмите «Подключить» один раз; если он не подойдёт, действует прежний."
+        case .passwordChanged:
+            return "Пароль изменён и сохранён. VPN Keeper подключится с новым паролем и свежим кодом."
         }
     }
     public var retryable: Bool {
         self == .network || self == .timeout || self == .service || self == .clientBusy || self == .updating
+            || self == .passwordChanged
     }
 }
 
@@ -97,9 +108,12 @@ public struct LoginConversation {
     public enum Field: Equatable {
         case group(String)
         case username, password, otp, passwordPlusOTP, acceptBanner
+        case newPassword, verifyPassword
     }
     public enum Action: Equatable {
         case send(Field)
+        /// Нужен ввод пользователя; после ответа вызвать `newPasswordProvided()`.
+        case requestNewPassword(optional: Bool)
         case connected
         case fail(VPNFailure)
     }
@@ -113,10 +127,41 @@ public struct LoginConversation {
     static let secondaryPrompt =
         #"^(?:vpn>\s*)?(?:second|secondary|vpn)\s+password(?:\s*/\s*(?:otp|passcode))?\s*:?\s*$"#
 
+    static let newPasswordPrompt = #"^(?:vpn>\s*)?new password\s*:\s*$"#
+    static let verifyPasswordPrompt = #"^(?:vpn>\s*)?(?:verify|confirm)(?: new)? password\s*:\s*$"#
+    static let oldPasswordPrompt = #"^(?:vpn>\s*)?old password\s*:\s*$"#
+    /// Новый пароль введён и ждёт запроса «Verify Password:».
+    private var awaitingVerify = false
+    public mutating func newPasswordProvided() { awaitingVerify = true }
+
     /// Incremental parser: a prompt may arrive without a newline, or split across reads.
     public mutating func receive(_ chunk: String) -> Action? {
         buffer += chunk.replacingOccurrences(of: "\r", with: "\n")
         if buffer.utf8.count > 65536 { return .fail(.unsupported) }
+        // Смена пароля разбирается раньше ошибок: сервер может сначала написать «Login failed», а затем
+        // предложить новый пароль. Запрос принимается только после того, как вход уже был отправлен.
+        let last =
+            buffer.components(separatedBy: "\n").last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })?
+            .trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        if sent.contains("primary") {
+            if last.range(of: Self.newPasswordPrompt, options: .regularExpression) != nil {
+                let optional = PasswordText.isOptional(buffer)
+                awaitingVerify = false
+                buffer = ""
+                return .requestNewPassword(optional: optional)
+            }
+            if last.range(of: Self.verifyPasswordPrompt, options: .regularExpression) != nil {
+                guard awaitingVerify else { return .fail(.unsupported) }
+                awaitingVerify = false
+                buffer = ""
+                return .send(.verifyPassword)
+            }
+            if last.range(of: Self.oldPasswordPrompt, options: .regularExpression) != nil, !sent.contains("old") {
+                sent.insert("old")
+                buffer = ""
+                return .send(.password)
+            }
+        }
         if let failure = CLIText.failure(buffer) { return .fail(failure) }
         if CLIText.state(buffer) == .connected { return .connected }
         if !profile.group.isEmpty, !sent.contains("group") {
