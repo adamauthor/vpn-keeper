@@ -15,4 +15,9 @@ if [[ -d "$testing_frameworks/Testing.framework" ]]; then
   test_command+=(-Xswiftc -F -Xswiftc "$testing_frameworks" -Xlinker -F -Xlinker "$testing_frameworks" -Xlinker -rpath -Xlinker "$testing_frameworks")
   test_command+=(-Xlinker -rpath -Xlinker "$developer_dir/Library/Developer/usr/lib")
 fi
+# With an older SDKROOT the compiler does not look for the Swift Testing macros in this subdirectory.
+testing_plugins="$developer_dir/usr/lib/swift/host/plugins/testing"
+if [[ -d "$testing_plugins" ]]; then
+  test_command+=(-Xswiftc -plugin-path -Xswiftc "$testing_plugins")
+fi
 "${test_command[@]}"

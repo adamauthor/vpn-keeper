@@ -9,6 +9,7 @@ public enum CLIResult: Equatable {
 public enum CLIPhase: String, Codable {
     case startingState, startingConnection, startingDisconnect
     case sentGroup, sentUsername, sentOTP, sentPassword, sentPasswordAndOTP, acceptedBanner
+    case requestedNewPassword, sentNewPassword, keptPassword
     case connected, failed
 }
 
@@ -28,6 +29,14 @@ public final class CLIProcess: @unchecked Sendable {
     private let executable: URL
     private let onPhase: (@Sendable (CLIPhase) -> Void)?
     private let onStall: (@Sendable (String) -> Void)?
+    private let onNewPassword: (@Sendable (PasswordChangePrompt) async -> PasswordChangeReply)?
+    /// Итоги для вызывающего кода; читать только после `run()`.
+    public private(set) var passwordOutcome = PasswordChangeOutcome.none
+    public private(set) var serverReason: String?
+    private var newPassword: String?
+    private var submitted = false
+    private var awaitingReply = false
+    private var pendingFailure: VPNFailure?
     private var continuation: CheckedContinuation<CLIResult, Never>?
     private var finished = false
     private var cancelled = false
@@ -40,12 +49,14 @@ public final class CLIProcess: @unchecked Sendable {
 
     public init(
         executable: URL, request: Request, onPhase: (@Sendable (CLIPhase) -> Void)? = nil,
-        onStall: (@Sendable (String) -> Void)? = nil
+        onStall: (@Sendable (String) -> Void)? = nil,
+        onNewPassword: (@Sendable (PasswordChangePrompt) async -> PasswordChangeReply)? = nil
     ) {
         self.executable = executable
         self.request = request
         self.onPhase = onPhase
         self.onStall = onStall
+        self.onNewPassword = onNewPassword
         if case .connect(let profile, _) = request { conversation = LoginConversation(profile: profile) }
     }
 
@@ -104,9 +115,14 @@ public final class CLIProcess: @unchecked Sendable {
         }
         let timeout: TimeInterval
         if case .connect = request { timeout = 120 } else { timeout = 12 }
-        let deadline = DispatchWorkItem { [weak self] in self?.finish(.failed(.timeout)) }
-        self.deadline = deadline
-        queue.asyncAfter(deadline: .now() + timeout, execute: deadline)
+        armDeadline(timeout, .timeout)
+    }
+
+    private func armDeadline(_ seconds: TimeInterval, _ failure: VPNFailure) {
+        deadline?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.finish(.failed(failure)) }
+        deadline = item
+        queue.asyncAfter(deadline: .now() + seconds, execute: item)
     }
 
     private func receive(_ data: Data) {
@@ -120,14 +136,20 @@ public final class CLIProcess: @unchecked Sendable {
             finish(.failed(.unsupported))
             return
         }
-        if let failure = CLIText.failure(transcript) {
-            finish(.failed(failure))
+        let action = conversation?.receive(text)
+        if case .requestNewPassword(let optional) = action {
+            requestNewPassword(optional: optional)
             return
         }
-        guard conversation != nil, let action = conversation?.receive(text) else { return }
+        if let failure = CLIText.failure(transcript) {
+            failSoon(failure)
+            return
+        }
+        guard let action, pendingFailure == nil, !awaitingReply else { return }
         switch action {
+        case .requestNewPassword: break
         case .connected: finish(.state(.connected))
-        case .fail(let failure): finish(.failed(failure))
+        case .fail(let failure): failSoon(failure)
         case .send(let field):
             var delay: TimeInterval = 0
             if case .connect(_, let vault) = request {
@@ -142,6 +164,64 @@ public final class CLIProcess: @unchecked Sendable {
         }
     }
 
+    /// Отказ во входе закрываем через секунду: следом может прийти причина или предложение сменить пароль.
+    private func failSoon(_ failure: VPNFailure) {
+        guard case .connect = request, failure == .authentication else {
+            finish(.failed(failure))
+            return
+        }
+        guard pendingFailure == nil else { return }
+        pendingFailure = failure
+        queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, let failure = self.pendingFailure else { return }
+            self.finish(.failed(failure))
+        }
+    }
+
+    private func requestNewPassword(optional: Bool) {
+        guard !awaitingReply else { return }
+        pendingFailure = nil
+        let notice = (submitted ? PasswordText.rejectionLine(transcript) : PasswordText.expiryLine(transcript))
+            .map(sanitized)
+        // Повторный запрос после отправки означает, что предыдущий вариант не принят.
+        if submitted { passwordOutcome = .rejected }
+        submitted = false
+        newPassword = nil
+        // Старые сообщения уже учтены: «Login failed» до смены пароля не должно оборвать её.
+        transcript = ""
+        onPhase?(.requestedNewPassword)
+        guard let onNewPassword else {
+            if optional { answer(.keepCurrent) } else { finish(.failed(.passwordExpired)) }
+            return
+        }
+        awaitingReply = true
+        armDeadline(300, .passwordExpired)
+        let prompt = PasswordChangePrompt(optional: optional, notice: notice)
+        Task { [weak self] in
+            let reply = await onNewPassword(prompt)
+            self?.queue.async { [weak self] in self?.answer(reply) }
+        }
+    }
+
+    private func answer(_ reply: PasswordChangeReply) {
+        awaitingReply = false
+        guard !finished else { return }
+        guard process.isRunning else {
+            finish(.failed(.passwordExpired))
+            return
+        }
+        switch reply {
+        case .cancel:
+            finish(.failed(.passwordExpired))
+            return
+        case .keepCurrent: newPassword = ""
+        case .submit(let value): newPassword = value
+        }
+        armDeadline(120, .timeout)
+        conversation?.newPasswordProvided()
+        respond(.newPassword)
+    }
+
     private func respond(_ field: LoginConversation.Field) {
         guard !finished, process.isRunning, case .connect(let profile, let vault) = request else { return }
         do {
@@ -153,23 +233,31 @@ public final class CLIProcess: @unchecked Sendable {
             case .otp: value = try vault.token.code()
             case .passwordPlusOTP: value = vault.password + (try vault.token.code())
             case .acceptBanner: value = "y"
+            case .newPassword, .verifyPassword: value = newPassword ?? ""
             }
-            if echoesPasswords {
+            if echoesPasswords, !value.isEmpty {
                 switch field {
-                case .otp, .password, .passwordPlusOTP:
+                case .otp, .password, .passwordPlusOTP, .newPassword, .verifyPassword:
                     pendingEcho = Data(value.utf8)
                     echoBuffer = Data()
                 default: break
                 }
             }
             try input.fileHandleForWriting.write(contentsOf: Data((value + "\n").utf8))
+            // Эхо ответа вырезается вместе с переводом строки; возвращаем его, чтобы сообщение не слиплось с вопросом.
+            transcript += "\n"
             switch field {
             case .group: onPhase?(.sentGroup)
             case .username: onPhase?(.sentUsername)
             case .otp: onPhase?(.sentOTP)
             case .password: onPhase?(.sentPassword)
             case .passwordPlusOTP: onPhase?(.sentPasswordAndOTP)
-            case .acceptBanner: onPhase?(.acceptedBanner)
+            case .acceptBanner:
+                // Баннер показывают только после успешной проверки, значит новый пароль принят.
+                if submitted, let newPassword { passwordOutcome = .changed(newPassword) }
+                onPhase?(.acceptedBanner)
+            case .newPassword: onPhase?(value.isEmpty ? .keptPassword : .sentNewPassword)
+            case .verifyPassword: submitted = !value.isEmpty
             }
         } catch { finish(.failed(.unsupported)) }
     }
@@ -178,19 +266,47 @@ public final class CLIProcess: @unchecked Sendable {
     /// Секреты и логин вычищаются; длинные строки не отдаются.
     private func stalledPrompt() -> String? {
         guard
-            var line = transcript.replacingOccurrences(of: "\r", with: "\n").components(separatedBy: "\n")
+            let line = transcript.replacingOccurrences(of: "\r", with: "\n").components(separatedBy: "\n")
                 .last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })?
                 .trimmingCharacters(in: .whitespaces), line.count <= 120
         else { return nil }
+        return sanitized(line)
+    }
+
+    private func sanitized(_ text: String) -> String {
+        var line = text
         if case .connect(let profile, let vault) = request {
-            var secrets = [vault.password, profile.username]
+            var secrets = [vault.password, profile.username, newPassword ?? ""]
             if let code = try? vault.token.code() { secrets.append(code) }
             for secret in secrets where !secret.isEmpty {
                 line = line.replacingOccurrences(of: secret, with: "•••")
             }
         }
-        line = line.replacingOccurrences(of: #"\d{6,}"#, with: "•••", options: .regularExpression)
-        return line
+        return line.replacingOccurrences(of: #"\d{6,}"#, with: "•••", options: .regularExpression)
+    }
+
+    /// Итог смены пароля и точная причина отказа; вызывается один раз, пока журнал ещё не очищен.
+    private func settle(_ result: CLIResult) -> CLIResult {
+        guard case .connect = request else { return result }
+        if submitted, let newPassword {
+            if result == .state(.connected) || PasswordText.isChanged(transcript) {
+                passwordOutcome = .changed(newPassword)
+            } else if passwordOutcome != .changed(newPassword) {
+                passwordOutcome = PasswordText.isRejected(transcript) ? .rejected : .unconfirmed
+            }
+        }
+        serverReason = PasswordText.reason(transcript).map(sanitized)
+        guard case .failed(let failure) = result else { return result }
+        // Эти причины не связаны с паролем и важнее итога его смены.
+        guard [.authentication, .network, .timeout, .unsupported, .passwordExpired].contains(failure) else {
+            return result
+        }
+        switch passwordOutcome {
+        case .changed: return .failed(.passwordChanged)
+        case .unconfirmed: return .failed(.passwordUnconfirmed)
+        case .rejected: return .failed(.passwordRejected)
+        case .none: return PasswordText.isExpired(transcript) ? .failed(.passwordExpired) : result
+        }
     }
 
     private func removeExpectedEcho(_ data: Data) -> Data {
@@ -214,7 +330,7 @@ public final class CLIProcess: @unchecked Sendable {
 
     private func exited() {
         guard !finished else { return }
-        if let failure = CLIText.failure(transcript) {
+        if let failure = pendingFailure ?? CLIText.failure(transcript) {
             finish(.failed(failure))
             return
         }
@@ -229,9 +345,11 @@ public final class CLIProcess: @unchecked Sendable {
         }
     }
 
-    private func finish(_ result: CLIResult) {
+    private func finish(_ outcome: CLIResult) {
         guard !finished else { return }
         finished = true
+        let result = settle(outcome)
+        pendingFailure = nil
         if result == .state(.connected) { onPhase?(.connected) } else if case .failed = result { onPhase?(.failed) }
         deadline?.cancel()
         deadline = nil
@@ -250,6 +368,7 @@ public final class CLIProcess: @unchecked Sendable {
         }
         // No raw transcript survives completion, including echoed responses.
         transcript = ""
+        newPassword = nil
         conversation = nil
         pendingEcho = nil
         echoBuffer = Data()

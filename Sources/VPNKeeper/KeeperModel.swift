@@ -50,6 +50,9 @@ final class KeeperModel: ObservableObject {
     private var lastConnectTrace: [String] = []
     private var lastStall: String?
     private var lastFailure: String?
+    private var lastServerReason: String?
+    private var lastPasswordOutcome = PasswordChangeOutcome.none
+    private let passwordWindow = PasswordChangeWindow()
     private var lastAttempt: Date?
     private var busySince: Date?
     private var commandObserver: NSObjectProtocol?
@@ -288,6 +291,7 @@ final class KeeperModel: ObservableObject {
         ]
         if let holdUntil { status["holdUntil"] = ISO8601DateFormatter().string(from: holdUntil) }
         if let lastFailure { status["lastFailure"] = lastFailure }
+        if let lastServerReason { status["serverReason"] = lastServerReason }
         if let lastStall { status["stalledAt"] = lastStall }
         if let lastAttempt { status["lastAttempt"] = ISO8601DateFormatter().string(from: lastAttempt) }
         if let retryAt { status["retryAt"] = ISO8601DateFormatter().string(from: retryAt) }
@@ -514,11 +518,15 @@ final class KeeperModel: ObservableObject {
             connecting = true
             lastConnectTrace = []
             lastStall = nil
+            lastServerReason = nil
+            lastPasswordOutcome = .none
             lastAttempt = Date()
             lastFailure = nil
         } else {
             connecting = false
         }
+        var currentPassword = ""
+        if case .connect(_, let vault) = request { currentPassword = vault.password }
         let operation = CLIProcess(
             executable: executable, request: request,
             onPhase: { [weak self] phase in
@@ -534,11 +542,64 @@ final class KeeperModel: ObservableObject {
                     self?.log("Cisco ждёт: " + prompt)
                     self?.publishRuntime()
                 }
+            },
+            onNewPassword: { [weak self, currentPassword] prompt in
+                await self?.askNewPassword(prompt, current: currentPassword) ?? .cancel
             })
         active = operation
         let result = await operation.run()
         active = nil
+        if connecting {
+            passwordWindow.close()
+            lastServerReason = operation.serverReason
+            lastPasswordOutcome = operation.passwordOutcome
+        }
         return result
+    }
+
+    private func askNewPassword(_ prompt: PasswordChangePrompt, current: String) async -> PasswordChangeReply {
+        state = "Нужен новый пароль"
+        detail = "Cisco ждёт новый пароль. Введите его в открывшемся окне."
+        log(prompt.optional ? "Сервер предложил сменить пароль" : "Сервер потребовал новый пароль")
+        let reply = await passwordWindow.ask(prompt, currentPassword: current)
+        busySince = Date()
+        if case .submit = reply {
+            state = "Смена пароля…"
+            detail = "Cisco передаёт новый пароль серверу."
+        }
+        return reply
+    }
+
+    /// Итог смены пароля обрабатывается, даже если вход прерван сном или отключением: старый пароль уже не годится.
+    /// Возвращает false, если дальше продолжать нельзя.
+    private func settlePasswordChange(_ credentials: VaultEntry, interrupted: Bool) -> Bool {
+        switch lastPasswordOutcome {
+        case .changed(let password):
+            lastPasswordOutcome = .none
+            do {
+                try KeychainStore.save(VaultEntry(password: password, token: credentials.token))
+                log("Пароль изменён и сохранён")
+                return true
+            } catch {
+                blockUntilAttention()
+                detail =
+                    "Пароль на сервере изменён, но не сохранился в Связке ключей. Введите новый пароль в настройках и нажмите «Сохранить»."
+                log("Новый пароль не сохранён в связке ключей")
+                return false
+            }
+        case .unconfirmed where interrupted:
+            fail(.passwordUnconfirmed)
+            return false
+        default: return true
+        }
+    }
+
+    private func blockUntilAttention() {
+        automaticBlocked = true
+        retryAt = nil
+        defaults.set(true, forKey: "automaticBlocked")
+        defaults.set(true, forKey: "blockedFatal")
+        state = "Автоподключение приостановлено"
     }
 
     private func suspend() {
@@ -558,6 +619,11 @@ final class KeeperModel: ObservableObject {
             state = "Cisco обновляется · повтор через 60 сек."
             detail = failure.message
             log("Cisco обновляется; повтор через 60 сек.")
+        } else if failure == .passwordChanged {
+            // Одноразовый код уже использован, поэтому ждём следующий.
+            retryAt = Date().addingTimeInterval(31)
+            state = "Пароль изменён · подключение через 31 сек."
+            detail = failure.message
         } else if failure.retryable {
             let delay = retry.nextDelay()
             retryAt = Date().addingTimeInterval(delay)
@@ -565,19 +631,20 @@ final class KeeperModel: ObservableObject {
             detail = failure.message
             log("Сбой подключения (\(failure.rawValue)); повтор через \(Int(delay)) сек.")
         } else {
-            automaticBlocked = true
-            retryAt = nil
-            defaults.set(true, forKey: "automaticBlocked")
-            defaults.set(true, forKey: "blockedFatal")
-            state = "Автоподключение приостановлено"
+            blockUntilAttention()
             detail = failure.message
+            if let lastServerReason {
+                detail += " Ответ сервера: " + lastServerReason
+            } else if failure == .authentication {
+                detail += " Причину сервер не назвал."
+            }
             log("Вход остановлен: требуется внимание")
         }
     }
 
     func tick(force: Bool = false) async {
         // Самовосстановление: операция Cisco не должна висеть дольше собственных таймаутов (120 и 12 секунд).
-        if busy, let since = busySince, Date().timeIntervalSince(since) > 180 {
+        if busy, !passwordWindow.isOpen, let since = busySince, Date().timeIntervalSince(since) > 180 {
             generation += 1
             active?.cancel()
             busy = false
@@ -651,6 +718,7 @@ final class KeeperModel: ObservableObject {
                     connectedResult = await execute(executable, .connect(validated, credentials))
                 }
             }
+            guard settlePasswordChange(credentials, interrupted: revision != generation) else { return }
             guard revision == generation else { return }
             switch connectedResult {
             case .state(.connected):
