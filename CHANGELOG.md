@@ -2,6 +2,14 @@
 
 Changes follow [Semantic Versioning](https://semver.org/).
 
+## [1.4.1] - 2026-12-22
+
+### Fixed
+- System-wide UI freezes: a connected tunnel was checked with the Cisco CLI every 15 seconds. Every check starts a
+  short-lived Cisco process that opens a WindowServer connection, and WindowServer froze the screen while discarding
+  thousands of them. A connected tunnel is now checked every 2 minutes; a change of network interfaces, wake and
+  unlock still trigger an immediate check, and connecting or disconnected states are still checked every 15 seconds.
+
 ## [1.4.0] - 2026-12-19
 
 ### Added
