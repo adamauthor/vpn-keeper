@@ -41,6 +41,7 @@ final class KeeperModel: ObservableObject {
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
     private var nextProbe = Date.distantPast
+    private var pathInterfaces: [String] = []
     private var automaticBlocked = false
     private var diagnosticsPassed = false
     private var generation = 0
@@ -99,12 +100,16 @@ final class KeeperModel: ObservableObject {
                 guard let self else { return }
                 let wasAvailable = self.networkAvailable
                 self.networkAvailable = path.status == .satisfied
+                // A connected tunnel is polled rarely, so re-check as soon as the set of interfaces changes.
+                let interfaces = path.availableInterfaces.map(\.name)
+                let interfacesChanged = interfaces != self.pathInterfaces
+                self.pathInterfaces = interfaces
                 if !self.networkAvailable {
                     self.generation += 1
                     self.active?.cancel()
                     self.state = "Ожидание сети"
                     self.connected = false
-                } else if !wasAvailable {
+                } else if !wasAvailable || interfacesChanged {
                     self.nextProbe = .distantPast
                 }
             }
@@ -652,7 +657,7 @@ final class KeeperModel: ObservableObject {
         }
         guard !busy, !sleeping, !locked, networkAvailable else { return }
         guard force || Date() >= nextProbe else { return }
-        nextProbe = Date().addingTimeInterval(15)
+        nextProbe = Date().addingTimeInterval(ProbePolicy.transitional)
         if !diagnosticsPassed {
             if force { await diagnose() }
             guard diagnosticsPassed else { return }
@@ -670,6 +675,7 @@ final class KeeperModel: ObservableObject {
         case .state(.connected):
             if !connected { log("Cisco сообщил: VPN подключён") }
             connected = true
+            nextProbe = Date().addingTimeInterval(ProbePolicy.interval(after: .connected))
             state = "Cisco VPN подключён"
             // Cisco reports global tunnel state. Do not assume which server owns it.
             detail = "Туннель Cisco активен. Адрес текущего туннеля не проверяется."
