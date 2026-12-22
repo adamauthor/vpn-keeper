@@ -25,6 +25,9 @@ jobs:
             arch: x86_64
           - os: macos-15
             arch: arm64
+    # The signing secrets live only in the "release" environment, which GitHub opens to v* tags alone:
+    # a workflow edited in a branch or a pull request cannot read them.
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     env:
@@ -48,17 +51,17 @@ jobs:
       - name: Lint Swift
         run: xcrun swift-format lint --strict --recursive Sources Tests Package.swift Scripts/Icon.swift Scripts/UpdateSign.swift
       # Releases are signed with the long-lived "VPN Keeper Release" certificate: the Keychain grant and in-app
-      # updates rely on every version having the same signer. Pull requests without the secret build ad-hoc.
+      # updates rely on every version having the same signer. Branches and pull requests build ad-hoc.
       - name: Import signing certificate
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'push'
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           CODESIGN_P12_BASE64: ${{ secrets.CODESIGN_P12_BASE64 }}
           CODESIGN_P12_PASSWORD: ${{ secrets.CODESIGN_P12_PASSWORD }}
         run: |
           if [[ -z "$CODESIGN_P12_BASE64" ]]; then
-            [[ "$GITHUB_REF" != refs/tags/* ]] || { echo "Signing certificate secret is required for a release" >&2; exit 1; }
-            exit 0
+            echo "Signing certificate secret is required for a release" >&2
+            exit 1
           fi
           keychain="$RUNNER_TEMP/release.keychain-db"
           keychain_password="$(uuidgen)"
