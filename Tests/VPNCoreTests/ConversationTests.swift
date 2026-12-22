@@ -92,6 +92,47 @@ struct ConversationTests {
         checkEqual(c.receive("Second Password: "), .send(.password))
     }
 
+    @Test func testRussianCiscoPromptsAsPrinted() {
+        var p = profile()
+        p.group = "VPN-USERS"
+        var c = LoginConversation(profile: p)
+        checkNil(c.receive("  >> Пожалуйста, введите имя пользователя и пароль\n    0) VPN-USERS\n    1) VPN_OTHER\n"))
+        checkEqual(c.receive("Группа: [VPN-USERS] "), .send(.group("0")))
+        checkEqual(c.receive("\nСотрудник: [alice] "), .send(.username))
+        checkEqual(
+            c.receive("** unable to get tty! (using stdin), password will echo **\nПароль из Google Authenticator: "),
+            .send(.otp))
+        checkEqual(
+            c.receive("** unable to get tty! (using stdin), password will echo **\nПароль от УЗ "), .send(.password))
+        checkEqual(c.receive("\n  >> state: Подключено\n"), .connected)
+    }
+
+    @Test func testRussianAccountPasswordIsNeverSentFirstOrToSimilarPrompts() {
+        var wrongOrder = LoginConversation(profile: profile())
+        checkEqual(wrongOrder.receive("Пароль от УЗ "), .fail(.unsupported))
+        var unknown = LoginConversation(profile: profile())
+        checkEqual(unknown.receive("Пароль от прокси: "), .fail(.unsupported))
+    }
+
+    @Test func testRussianStatesAndFailures() {
+        for (text, state) in [
+            ("Отключено", VPNState.disconnected), ("Подключено", .connected),
+            ("Выполняется подключение", .connecting), ("Выполняется повторное подключение", .reconnecting),
+            ("Неизвестное", .unknown),
+        ] {
+            checkEqual(CLIText.state("\r  >> state: \(text)\n\r"), state)
+        }
+        checkEqual(
+            CLIText.failure(
+                "Функция подключения недоступна. Другой экземпляр приложения Cisco Secure Client получил это."),
+            .clientBusy)
+        checkEqual(CLIText.failure("  >> error: Ошибка аутентификации."), .authentication)
+        checkEqual(CLIText.failure("Не удалось войти в систему."), .authentication)
+        checkEqual(CLIText.failure("Служба VPN недоступна."), .service)
+        checkEqual(CLIText.failure("Ненадежный сервер!"), .certificate)
+        checkNil(CLIText.failure("  >> Пожалуйста, введите имя пользователя и пароль"))
+    }
+
     @Test func testOlderProfilesKeepFieldsWhenRecoveryOptionIsAdded() throws {
         let json = Data(
             #"{"server":"https://vpn.example.com","group":"Staff","username":"alice","authMode":"otpThenPassword","acceptBanner":true}"#

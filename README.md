@@ -11,7 +11,7 @@
 
 <p align="center">
   A native menu bar companion for <strong>Cisco Secure Client / AnyConnect</strong>.<br>
-  Start at login, generate your OTP locally, and reconnect when your VPN drops.
+  Control Cisco from Telegram, enter a fresh OTP, or opt into automatic TOTP reconnection.
 </p>
 
 <p align="center"><strong>English</strong> · <a href="docs/README.ru.md">Русский</a> · <a href="https://github.com/adamauthor/vpn-keeper/releases">Releases</a> · <a href="docs/SECURITY-ARCHITECTURE.md">How secrets are handled</a></p>
@@ -20,7 +20,7 @@
 
 | | |
 |---|---|
-| **Reconnects automatically** | Checks Cisco every 15 seconds; network failures get three additional attempts, after 30, 60, and 120 seconds. |
+| **Reconnects automatically** | Checks Cisco every 5 seconds; network failures get three additional attempts, after 30, 60, and 120 seconds. |
 | **Starts at login** | Uses the native macOS login-item service, after you sign in and unlock your Keychain. |
 | **Generates OTP locally** | Reads a TOTP setup QR or a Google Authenticator export using Apple Vision and CryptoKit. |
 | **Keeps secrets in Keychain** | Stores the VPN password and one selected TOTP account on this Mac, without iCloud synchronization. |
@@ -53,14 +53,26 @@ Requires **macOS 13+** and an installed Cisco Secure Client / AnyConnect with it
 1. [Download a release](https://github.com/adamauthor/vpn-keeper/releases), or [build from source](#build-from-source). Choose the archive for your Mac: `arm64` for Apple Silicon, `x86_64` for Intel.
 2. Move **VPN Keeper.app** to **Applications** and open it.
 3. Enter the VPN address, exact group name, username, and regular VPN password.
-4. [Get a TOTP QR image](#get-a-totp-qr-image) and choose it with **«Выбрать QR…»**. For a Google Authenticator export, select the one account for your VPN.
+4. For optional automatic TOTP mode, [get a TOTP QR image](#get-a-totp-qr-image) and choose it with **«Выбрать QR…»**. For a Google Authenticator export, select the one account for your VPN.
 5. Select the authentication order. The default is **Password = OTP; Second Password = regular password**.
-6. Click **«Подключить»** to save and enable automatic reconnection. In the Keychain prompt, choose **Always Allow** for VPN Keeper.
+6. Click **«Подключить»** to save and connect with a fresh manual OTP, or enable reconnection in QR/TOTP mode. In the Keychain prompt, choose **Always Allow** for VPN Keeper.
 7. Enable **«Запускать VPN Keeper после входа в macOS»** for launch at login. Approve the login item in System Settings if macOS requests it.
 
 Close the window and leave the shield in the menu bar. **«Выключить авто»** pauses reconnection while preserving the current tunnel; **«Отключить VPN»** pauses reconnection and disconnects Cisco.
 
 Release builds use **ad-hoc code signing**. They are not Apple Developer ID signed or notarized. Keep macOS protections enabled; see [building and signing](docs/BUILDING.md) if your deployment requires Developer ID distribution.
+
+## Telegram and manual OTP
+
+Manual OTP is the default, including on upgrade; your saved profile, password and TOTP seed are retained. Save the VPN profile first. In settings, enable Telegram, enter your allowed numeric user ID and bot token, then click **«Сохранить Telegram»**. The token is stored in a separate local Keychain item. Start a private conversation with the bot using `/start`; the Mac uses outgoing long polling, without a public server.
+
+The bot maintains one status message with **«Подключить»** / **«Отключить»** buttons. Only the configured user in a private chat can operate it. Cisco state is checked every five seconds while the Mac is awake, unlocked and online; the last successful check is displayed in UTC. An old timestamp means the state is stale. Cisco reports global tunnel state, so the status does not identify the connected server. Keep the status message; if you delete it, re-enter and save the bot token to create a replacement.
+
+If the first status request times out, Keeper retains the creation attempt across restarts and does not automatically send another status. If the message arrived, press one of its buttons to recover its ID and resume updates. If no message arrived, re-enter and save the bot token to explicitly start a new attempt. Settings show when this recovery is needed. Explicit API rejections, such as a chat that has not been started yet, can be retried automatically.
+
+In manual mode, send a current 6- or 8-digit Authenticator code directly to the private bot chat to start connecting. The **«Подключить»** button still requests a code; replies to that request are valid for two minutes. The bot removes its prompt after a code is sent, the request is cancelled, or the two minutes expire. The bot calls `deleteMessage` before validating the code, including malformed messages. If deletion fails, sign-in stops: delete the message yourself and send a new code. Telegram transports the code; deletion cannot guarantee removal from notifications or Telegram infrastructure. The code is never saved for reconnection. You can also enter a current code in the secure field on the Mac. Every new connection requires a new code.
+
+Select **QR / TOTP** and save to opt into automatic reconnection. Switching modes preserves the saved seed; **«Удалить сохранённый TOTP-секрет…»** explicitly removes only that seed, retaining the profile and password. Storing the permanent seed and password on one Mac lets access to that Mac replace the phone factor. **«Отключить»** cancels pending sign-in, disconnects Cisco and disables automatic reconnection. Reconnection means a new sign-in after a drop; it does not extend the server's session lifetime.
 
 ## Get a TOTP QR image
 

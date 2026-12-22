@@ -9,6 +9,21 @@ import VPNCore
 final class KeeperModel: ObservableObject {
     @Published var profile: VPNProfile
     @Published var passwordDraft = ""
+    @Published var otpDraft = ""
+    @Published var otpMode: OTPMode = .manual
+    @Published var telegramUserDraft = ""
+    @Published var telegramTokenDraft = ""
+    @Published var telegramEnabled = false
+    @Published var telegramNotice = ""
+    private var telegram: TelegramKeeper?
+    private var telegramTask: Task<Void, Never>?
+    private var telegramStatusTask: Task<Void, Never>?
+    private let statusMonitor = VPNStatusMonitor()
+    private var checkedAt: Date? { statusMonitor.checkedAt }
+    private var checkedState: VPNState? { statusMonitor.state }
+    private var statusOperation: CiscoCommandOperation?
+    private(set) var disconnectTask: Task<Void, Never>?
+    private var pendingDisconnect = false
     @Published var pendingToken: TOTPToken?
     @Published var hasSavedCredentials: Bool
     @Published var keepConnected: Bool
@@ -17,24 +32,38 @@ final class KeeperModel: ObservableObject {
     @Published var state = "Проверка Cisco…"
     @Published var detail = ""
     @Published var diagnostic = ""
-    @Published var busy = false
+    @Published var busy = false {
+        didSet {
+            if !busy, pendingDisconnect {
+                pendingDisconnect = false
+                disconnect()
+            }
+        }
+    }
     @Published var connected = false
     @Published var importing = false
     @Published var importPreview: QRImportResult?
     @Published var events: [String] = []
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private let credentials: ProfileCredentialStore
+    private let cisco: CiscoController
     private let monitor = NWPathMonitor()
     private var networkAvailable = false
     private var sleeping = false
     private var locked = false
     private var retry = RetryPolicy()
     private var retryAt: Date?
-    private var active: CLIProcess?
+    private var active: CiscoCommandOperation?
+    private var lastConnectMayHaveSentOTP = false
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
     private var nextProbe = Date.distantPast
-    private var automaticBlocked = false
+    private var reconnectState: AutomaticReconnectState { AutomaticReconnectState(defaults: defaults) }
+    private var automaticBlocked: Bool {
+        get { reconnectState.blocked }
+        set { reconnectState.blocked = newValue }
+    }
     private var diagnosticsPassed = false
     private var generation = 0
     private var startupTask: Task<Void, Never>?
@@ -46,30 +75,42 @@ final class KeeperModel: ObservableObject {
 
     static let ciscoPaths = ["/opt/cisco/secureclient/bin/vpn", "/opt/cisco/anyconnect/bin/vpn"]
     var executable: URL? {
-        Self.ciscoPaths.first(where: FileManager.default.isExecutableFile(atPath:)).map { URL(fileURLWithPath: $0) }
+        cisco.executable
     }
     var edited: Bool { profile != savedProfile || !passwordDraft.isEmpty || pendingToken != nil }
     var tokenDescription: String {
         if let token = pendingToken {
             return "\(token.label) · \(token.digits) цифр · \(token.period) сек. · сохранить"
         }
-        return hasSavedCredentials
-            ? "TOTP сохранён в Связке ключей" : "QR настройки TOTP или экспорт Google Authenticator"
+        return "QR настройки TOTP или экспорт Google Authenticator · необязательно для ручного режима"
     }
 
-    init() {
+    init(
+        defaults: UserDefaults = .standard, credentials: ProfileCredentialStore? = nil,
+        cisco: CiscoController? = nil, networkAvailable: Bool = false, startServices: Bool = true
+    ) {
+        self.defaults = defaults
+        self.cisco = cisco ?? InstalledCiscoController()
+        self.networkAvailable = networkAvailable
+        let profileStore = credentials ?? KeychainProfileStore()
+        self.credentials = profileStore
         let stored = defaults.data(forKey: "profile").flatMap { try? JSONDecoder().decode(VPNProfile.self, from: $0) }
         profile = stored ?? VPNProfile()
         savedProfile = stored
         hasSavedCredentials = defaults.bool(forKey: "hasCredentials")
         keepConnected = defaults.bool(forKey: "keepConnected")
-        automaticBlocked = defaults.bool(forKey: "automaticBlocked")
         if defaults.bool(forKey: "hasPendingImportedToken") {
-            if let entry = try? KeychainStore.load(interactive: false) {
+            if let entry = try? profileStore.load(interactive: false) {
                 pendingToken = entry.token
                 detail = "QR импортирован локально. Заполните недостающие поля и нажмите «Подключить»."
             }
         }
+        otpMode = OTPMode(rawValue: defaults.string(forKey: "otpMode") ?? "") ?? .manual
+        telegramUserDraft = defaults.string(forKey: "telegramUserID") ?? ""
+        telegramEnabled = defaults.bool(forKey: "telegramEnabled")
+        if otpMode == .manual { setKeeping(false) }
+        guard startServices else { return }
+        configureTelegram()
         refreshLoginStatus()
         monitor.pathUpdateHandler = { [weak self] path in
             Task { @MainActor in
@@ -78,7 +119,9 @@ final class KeeperModel: ObservableObject {
                 self.networkAvailable = path.status == .satisfied
                 if !self.networkAvailable {
                     self.generation += 1
+                    self.telegram?.cancelOTP()
                     self.active?.cancel()
+                    self.cancelStatusProbe()
                     self.state = "Ожидание сети"
                     self.connected = false
                 } else if !wasAvailable {
@@ -108,7 +151,9 @@ final class KeeperModel: ObservableObject {
                 Task { @MainActor in
                     self?.locked = true
                     self?.generation += 1
+                    self?.telegram?.cancelOTP()
                     self?.active?.cancel()
+                    self?.cancelStatusProbe()
                 }
             })
         observers.append(
@@ -119,7 +164,7 @@ final class KeeperModel: ObservableObject {
                     self?.nextProbe = .distantPast
                 }
             })
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.publishRuntime()
                 await self?.tick()
@@ -161,6 +206,172 @@ final class KeeperModel: ObservableObject {
         defaults.set(enabled, forKey: "keepConnected")
     }
 
+    func saveTelegram() {
+        guard !busy else { return }
+        do {
+            guard let id = Int64(telegramUserDraft), id > 0 else {
+                throw KeeperError("Укажите положительный Telegram user ID.")
+            }
+            if !telegramTokenDraft.isEmpty {
+                let token = telegramTokenDraft
+                guard token.range(of: #"^[0-9]+:[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else {
+                    throw KeeperError("Неверный формат токена Telegram.")
+                }
+                try KeychainStore.save(VaultEntry(password: token), account: "telegram-bot")
+            }
+            guard let savedToken = try KeychainStore.load(interactive: true, account: "telegram-bot")?.password else {
+                throw KeeperError("Введите токен бота.")
+            }
+            let previousID = defaults.string(forKey: "telegramUserID")
+            if previousID != String(id) || !telegramTokenDraft.isEmpty {
+                defaults.removeObject(forKey: "telegramMessageID")
+                defaults.removeObject(forKey: "telegramStatusCreationID")
+            }
+            defaults.set(String(id), forKey: "telegramUserID")
+            defaults.set(telegramEnabled, forKey: "telegramEnabled")
+            telegramTokenDraft = ""
+            configureTelegram(token: savedToken)
+            telegramNotice = "Настройки Telegram сохранены. Откройте личный чат с ботом и отправьте /start."
+        } catch { telegramNotice = (error as? KeeperError)?.message ?? "Не удалось сохранить Telegram." }
+    }
+
+    private func configureTelegram(token: String? = nil) {
+        telegramTask?.cancel()
+        telegramStatusTask?.cancel()
+        telegram?.stop()
+        telegram = nil
+        guard telegramEnabled, let id = Int64(defaults.string(forKey: "telegramUserID") ?? ""), id > 0 else { return }
+        let botToken: String
+        if let token {
+            botToken = token
+        } else {
+            do {
+                guard let saved = try KeychainStore.load(interactive: true, account: "telegram-bot")?.password else {
+                    telegramNotice = "Токен Telegram не найден. Сохраните настройки Telegram заново."
+                    return
+                }
+                botToken = saved
+            } catch {
+                telegramNotice = (error as? KeeperError)?.message ?? "Не удалось прочитать токен Telegram."
+                return
+            }
+        }
+        let savedID = (defaults.object(forKey: "telegramMessageID") as? NSNumber)?.int64Value
+        let bot = TelegramKeeper(
+            api: TelegramAPI(token: botToken), userID: id, messageID: savedID,
+            statusCreationID: defaults.string(forKey: "telegramStatusCreationID"))
+        bot.willCreateStatus = { [weak self] creationID in
+            guard let self else { throw CancellationError() }
+            self.defaults.set(creationID, forKey: "telegramStatusCreationID")
+            guard self.defaults.synchronize() else {
+                throw KeeperError("Не удалось сохранить попытку создания статуса.")
+            }
+        }
+        bot.didRejectStatus = { [weak self] in self?.defaults.removeObject(forKey: "telegramStatusCreationID") }
+        bot.mode = otpMode
+        bot.canConnect = { [weak self] in
+            guard let self else { return false }
+            return !self.busy && !self.sleeping && !self.locked && self.networkAvailable && !self.connected
+        }
+        bot.connect = { [weak self] code in
+            guard let self else { return }
+            if let code { self.requestManualConnection(code) } else { self.startSavedAutomatic() }
+        }
+        bot.disconnect = { [weak self] in self?.disconnect() }
+        bot.didSaveMessage = { [weak self] id in self?.defaults.set(id, forKey: "telegramMessageID") }
+        telegram = bot
+        telegramTask = Task {
+            while !Task.isCancelled {
+                do {
+                    try await bot.processNextUpdates()
+                } catch {
+                    do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+                }
+            }
+        }
+        telegramStatusTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await bot.publish(state: self.checkedState, checkedAt: self.checkedAt)
+                if bot.statusRecoveryNeeded {
+                    self.telegramNotice =
+                        "Создание статуса не подтверждено. Нажмите кнопку в полученном сообщении для восстановления. Если сообщения нет, повторно введите и сохраните токен для новой попытки."
+                }
+                do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+            }
+        }
+    }
+
+    private func startSavedAutomatic() {
+        guard !busy, otpMode == .automatic, savedProfile != nil else { return }
+        reconnectState.resume()
+        keepConnected = reconnectState.keepConnected
+        retry.reset()
+        retryAt = nil
+        Task { await tick(force: true) }
+    }
+
+    @discardableResult
+    func requestManualConnection(_ code: String) -> Task<Void, Never> {
+        guard !busy, !sleeping, !locked, networkAvailable, let executable, let savedProfile else { return Task {} }
+        pause()
+        let revision = generation
+        busy = true
+        return Task {
+            defer { busy = false }
+            guard revision == generation else { return }
+            do {
+                let validated = try savedProfile.validated()
+                guard var credentials = try self.credentials.load(interactive: false) else {
+                    throw KeeperError("Сохраните пароль VPN.")
+                }
+                try credentials.validate(for: validated, requiresToken: false)
+                credentials.token = nil
+                let current = await execute(executable, .state)
+                guard revision == generation else { return }
+                guard current == .state(.disconnected) else {
+                    var reason = "Cisco не подтвердил отключённое состояние."
+                    if case .failed(let failure) = current { reason = failure.message }
+                    detail = reason + " Запросите новый код после проверки."
+                    telegram?.notice = detail
+                    return
+                }
+                state = "Подключение к VPN…"
+                let result = await connectWithGUIRecovery(
+                    executable, validated, credentials, revision: revision, manualOTP: code)
+                guard revision == generation else { return }
+                connected = result == .state(.connected)
+                state = connected ? "Cisco VPN подключён" : "VPN не подключён"
+                if result == .state(.connecting) || result == .state(.reconnecting) {
+                    state = "Cisco устанавливает соединение…"
+                }
+                detail = "Для следующего подключения потребуется новый код Authenticator."
+                if case .failed(let failure) = result { detail = failure.message }
+                telegram?.notice = connected ? "VPN подключён." : detail
+            } catch {
+                detail = (error as? KeeperError)?.message ?? "Не удалось подключить VPN."
+                telegram?.notice = detail
+            }
+        }
+    }
+
+    func deleteTOTP() {
+        guard !busy else { return }
+        do {
+            if var entry = try credentials.load(interactive: true) {
+                entry.token = nil
+                try credentials.save(entry)
+            }
+            pendingToken = nil
+            defaults.removeObject(forKey: "hasPendingImportedToken")
+            otpMode = .manual
+            defaults.set(otpMode.rawValue, forKey: "otpMode")
+            telegram?.mode = .manual
+            pause()
+            detail = "TOTP-секрет удалён. Профиль и пароль сохранены."
+        } catch { detail = error.localizedDescription }
+    }
+
     func refreshLoginStatus() {
         loginEnabled = SMAppService.mainApp.status == .enabled
         loginNeedsApproval = SMAppService.mainApp.status == .requiresApproval
@@ -183,14 +394,19 @@ final class KeeperModel: ObservableObject {
         guard !busy else { throw KeeperError("Дождитесь завершения операции Cisco.") }
         guard !importing, importPreview == nil else { throw KeeperError("Завершите выбор аккаунта в окне импорта QR.") }
         let validated = try profile.validated()
-        let previous = try KeychainStore.load(interactive: true)
-        guard let token = pendingToken ?? previous?.token else { throw KeeperError("Добавьте QR настройки TOTP.") }
+        let previous = try credentials.load(interactive: true)
+        let token = pendingToken ?? previous?.token
         let entry = VaultEntry(password: passwordDraft.isEmpty ? previous?.password ?? "" : passwordDraft, token: token)
-        try entry.validate(for: validated)
-        try KeychainStore.save(entry)
+        try entry.validate(for: validated, requiresToken: otpMode == .automatic)
+        try credentials.save(entry)
         defaults.set(try JSONEncoder().encode(validated), forKey: "profile")
         defaults.set(true, forKey: "hasCredentials")
         defaults.removeObject(forKey: "hasPendingImportedToken")
+        if defaults.string(forKey: "otpMode") != otpMode.rawValue {
+            pause()
+        }
+        defaults.set(otpMode.rawValue, forKey: "otpMode")
+        telegram?.mode = otpMode
         profile = validated
         savedProfile = validated
         passwordDraft = ""
@@ -199,8 +415,7 @@ final class KeeperModel: ObservableObject {
         automaticBlocked = false
         retry.reset()
         retryAt = nil
-        defaults.set(false, forKey: "automaticBlocked")
-        detail = "Настройки сохранены. Пароль и TOTP находятся в Связке ключей."
+        detail = "Настройки сохранены. Секреты находятся в Связке ключей."
         log("Настройки сохранены")
     }
 
@@ -244,8 +459,20 @@ final class KeeperModel: ObservableObject {
 
     func start() {
         guard !busy else { return }
+        let code = otpDraft
+        otpDraft = ""
         do { try save() } catch {
             detail = error.localizedDescription
+            return
+        }
+        if otpMode == .manual {
+            if [6, 8].contains(code.utf8.count), code.utf8.allSatisfy({ (48...57).contains($0) }) {
+                requestManualConnection(code)
+            } else if let telegram {
+                Task { await telegram.requestConnect() }
+            } else {
+                detail = "Введите текущий OTP или настройте Telegram."
+            }
             return
         }
         setKeeping(true)
@@ -258,8 +485,11 @@ final class KeeperModel: ObservableObject {
 
     func pause() {
         setKeeping(false)
+        telegram?.cancelOTP()
+        otpDraft = ""
         generation += 1
         active?.cancel()
+        cancelStatusProbe()
         retryAt = nil
         state = connected ? "VPN подключён · автоподключение выключено" : "Автоподключение выключено"
         detail = "Текущий туннель сохранится. Для отключения используйте кнопку «Отключить VPN»."
@@ -267,15 +497,23 @@ final class KeeperModel: ObservableObject {
     }
 
     func shutdown() {
+        telegramTask?.cancel()
+        telegramStatusTask?.cancel()
+        telegram?.stop()
         generation += 1
         active?.cancel()
+        cancelStatusProbe()
     }
 
     func disconnect() {
-        guard !busy, let executable else { return }
         pause()
-        Task {
-            busy = true
+        if busy {
+            pendingDisconnect = true
+            return
+        }
+        guard let executable else { return }
+        busy = true
+        disconnectTask = Task {
             state = "Отключение…"
             let result = await execute(executable, .disconnect)
             busy = false
@@ -294,7 +532,7 @@ final class KeeperModel: ObservableObject {
         guard !busy else { return }
         pause()
         do {
-            try KeychainStore.delete()
+            try credentials.delete()
             if SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval {
                 try SMAppService.mainApp.unregister()
             }
@@ -333,11 +571,11 @@ final class KeeperModel: ObservableObject {
             detail = failure.message
             state = "Требуется внимание"
         }
-        nextProbe = Date().addingTimeInterval(15)
+        nextProbe = Date().addingTimeInterval(5)
     }
 
-    private func execute(_ executable: URL, _ request: CLIProcess.Request) async -> CLIResult {
-        guard CiscoTrust.isValid(executable) else { return .failed(.signing) }
+    private func execute(_ executable: URL, _ request: CLIProcess.Request, manualOTP: String? = nil) async -> CLIResult
+    {
         let connecting: Bool
         if case .connect = request {
             connecting = true
@@ -347,25 +585,60 @@ final class KeeperModel: ObservableObject {
         } else {
             connecting = false
         }
-        let operation = CLIProcess(
-            executable: executable, request: request,
-            onPhase: { [weak self] phase in
-                guard connecting else { return }
-                Task { @MainActor in
-                    self?.lastConnectTrace.append(phase.rawValue)
-                    self?.publishRuntime()
-                }
-            })
+        guard
+            let operation = cisco.command(
+                executable: executable, request: request, manualOTP: manualOTP,
+                onPhase: { [weak self] phase in
+                    guard connecting else { return }
+                    Task { @MainActor in
+                        self?.lastConnectTrace.append(phase.rawValue)
+                        self?.publishRuntime()
+                    }
+                })
+        else { return .failed(.signing) }
         active = operation
         let result = await operation.run()
+        if connecting { lastConnectMayHaveSentOTP = await operation.mayHaveSentOTP }
         active = nil
+        if case .state = request, case .state(let status) = result {
+            statusMonitor.record(.state(status))
+            diagnosticsPassed = true
+        }
         return result
+    }
+
+    private func connectWithGUIRecovery(
+        _ executable: URL, _ profile: VPNProfile, _ credentials: VaultEntry, revision: Int, manualOTP: String? = nil
+    ) async -> CLIResult {
+        let result = await execute(executable, .connect(profile, credentials), manualOTP: manualOTP)
+        guard result == .failed(.clientBusy), profile.releaseCiscoGUI, revision == generation,
+            !lastConnectMayHaveSentOTP
+        else { return result }
+        state = "Освобождение управления Cisco…"
+        let current = await execute(executable, .state)
+        guard revision == generation else { return .failed(.cancelled) }
+        if current == .state(.connected) || current == .state(.connecting) || current == .state(.reconnecting) {
+            return current
+        }
+        guard current == .state(.disconnected), await cisco.releaseConnectionControl() else { return result }
+        guard revision == generation, manualOTP != nil || keepConnected, !sleeping, !locked, networkAvailable else {
+            return .failed(.cancelled)
+        }
+        log("Закрыт графический Cisco для освобождения управления")
+        return await execute(executable, .connect(profile, credentials), manualOTP: manualOTP)
+    }
+
+    private func cancelStatusProbe() {
+        statusMonitor.invalidate()
+        statusOperation?.cancel()
     }
 
     private func suspend() {
         sleeping = true
+        telegram?.cancelOTP()
         generation += 1
         active?.cancel()
+        cancelStatusProbe()
         state = "Компьютер спит"
     }
 
@@ -381,7 +654,6 @@ final class KeeperModel: ObservableObject {
         } else {
             automaticBlocked = true
             retryAt = nil
-            defaults.set(true, forKey: "automaticBlocked")
             state = "Автоподключение приостановлено"
             detail =
                 failure.retryable ? "Лимит повторов достигнут. Проверьте сеть и нажмите «Подключить»." : failure.message
@@ -390,19 +662,23 @@ final class KeeperModel: ObservableObject {
     }
 
     func tick(force: Bool = false) async {
-        guard !busy, !sleeping, !locked, networkAvailable else { return }
+        guard !sleeping, !locked, networkAvailable else { return }
         guard force || Date() >= nextProbe else { return }
-        nextProbe = Date().addingTimeInterval(15)
-        if !diagnosticsPassed {
-            if force { await diagnose() }
-            guard diagnosticsPassed else { return }
-        }
+        nextProbe = Date().addingTimeInterval(5)
         guard let executable else { return }
         let revision = generation
+        let observation = await statusMonitor.check {
+            guard let operation = cisco.command(executable: executable, request: .state, manualOTP: nil, onPhase: nil)
+            else { return .failed(.signing) }
+            statusOperation = operation
+            let result = await operation.run()
+            statusOperation = nil
+            return result
+        }
+        guard revision == generation, !busy, let result = observation else { return }
+        if case .state = result { diagnosticsPassed = true }
         busy = true
         defer { busy = false }
-        let result = await execute(executable, .state)
-        guard revision == generation else { return }
         switch result {
         case .failed(let failure):
             if keepConnected && !automaticBlocked { fail(failure) } else { diagnostic = failure.message }
@@ -423,7 +699,7 @@ final class KeeperModel: ObservableObject {
         case .state:
             connected = false
         }
-        guard keepConnected, !automaticBlocked, hasSavedCredentials, let savedProfile else {
+        guard reconnectState.canReconnect(mode: otpMode), hasSavedCredentials, let savedProfile else {
             if !automaticBlocked { state = "VPN отключён" }
             return
         }
@@ -433,46 +709,29 @@ final class KeeperModel: ObservableObject {
         }
         do {
             let validated = try savedProfile.validated()
-            guard let credentials = try KeychainStore.load(interactive: force) else {
+            guard let credentials = try self.credentials.load(interactive: force) else {
                 throw KeeperError("Пароль и QR не найдены в Связке ключей. Сохраните настройки заново.")
             }
             try credentials.validate(for: validated)
             state = "Подключение к VPN…"
             detail = "Cisco получает группу, логин, OTP и пароль."
             log("Начата попытка подключения")
-            var connectedResult = await execute(executable, .connect(validated, credentials))
-            if connectedResult == .failed(.clientBusy), validated.releaseCiscoGUI, revision == generation {
-                state = "Освобождение управления Cisco…"
-                detail = "Графический клиент Cisco мешает автоподключению. Сервис VPN продолжит работать."
-                let current = await execute(executable, .state)
-                guard revision == generation else { return }
-                if current == .state(.connected) {
-                    connectedResult = current
-                } else if current == .state(.connecting) || current == .state(.reconnecting) {
-                    state = "Cisco устанавливает соединение…"
-                    return
-                } else if current == .state(.disconnected), await CiscoGUI.releaseConnectionControl() {
-                    guard revision == generation, keepConnected, !sleeping, !locked, networkAvailable else { return }
-                    log("Закрыт графический Cisco для освобождения управления")
-                    // The failed capability request sent no credentials. Retry once after normal Quit.
-                    connectedResult = await execute(executable, .connect(validated, credentials))
-                }
-            }
+            let connectedResult = await connectWithGUIRecovery(executable, validated, credentials, revision: revision)
             guard revision == generation else { return }
             switch connectedResult {
             case .state(.connected):
                 connected = true
                 state = "Cisco VPN подключён"
-                detail = "Автоподключение включено. Проверка состояния каждые 15 секунд."
+                detail = "Автоподключение включено. Проверка состояния каждые 5 секунд."
                 retry.reset()
                 retryAt = nil
                 log("Соединение установлено")
+            case .state(.connecting), .state(.reconnecting): state = "Cisco устанавливает соединение…"
             case .failed(let failure): fail(failure)
             default: fail(.network)
             }
         } catch {
             automaticBlocked = true
-            defaults.set(true, forKey: "automaticBlocked")
             state = "Требуется настройка"
             detail = error.localizedDescription
         }

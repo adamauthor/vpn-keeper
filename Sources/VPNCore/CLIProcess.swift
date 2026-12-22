@@ -24,11 +24,16 @@ public final class CLIProcess: @unchecked Sendable {
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()
-    private let request: Request
+    private var request: Request
+    private var manualOTP: String?
+    private let usesManualOTP: Bool
     private let executable: URL
     private let onPhase: (@Sendable (CLIPhase) -> Void)?
     private var continuation: CheckedContinuation<CLIResult, Never>?
     private var finished = false
+    private var completionResult: CLIResult?
+    private var killDeadline: DispatchWorkItem?
+    private var otpMayHaveBeenSent = false
     private var cancelled = false
     private var transcript = ""
     private var conversation: LoginConversation?
@@ -36,14 +41,20 @@ public final class CLIProcess: @unchecked Sendable {
     private var echoesPasswords = false
     private var pendingEcho: Data?
     private var echoBuffer = Data()
+    private var partialCharacter = Data()
 
-    public init(executable: URL, request: Request, onPhase: (@Sendable (CLIPhase) -> Void)? = nil) {
+    public init(
+        executable: URL, request: Request, onPhase: (@Sendable (CLIPhase) -> Void)? = nil, manualOTP: String? = nil
+    ) {
+        self.usesManualOTP = manualOTP != nil
+        self.manualOTP = manualOTP
         self.executable = executable
         self.request = request
         self.onPhase = onPhase
         if case .connect(let profile, _) = request { conversation = LoginConversation(profile: profile) }
     }
 
+    /// Completes only after the child exits, including cancellation and forced termination.
     public func run() async -> CLIResult {
         await withTaskCancellationHandler(
             operation: {
@@ -51,6 +62,15 @@ public final class CLIProcess: @unchecked Sendable {
                     queue.async { self.start(continuation) }
                 }
             }, onCancel: { self.cancel() })
+    }
+
+    /// True once an OTP write was attempted, including a potentially partial write.
+    public var mayHaveSentOTP: Bool {
+        get async {
+            await withCheckedContinuation { continuation in
+                queue.async { continuation.resume(returning: self.otpMayHaveBeenSent) }
+            }
+        }
     }
 
     public func cancel() {
@@ -108,7 +128,11 @@ public final class CLIProcess: @unchecked Sendable {
         guard !finished else { return }
         let filtered = removeExpectedEcho(data)
         guard !filtered.isEmpty else { return }
-        let text = String(decoding: filtered, as: UTF8.self)
+        var bytes = partialCharacter + filtered
+        let complete = Self.completeUTF8Length(bytes)
+        partialCharacter = Data(bytes.dropFirst(complete))
+        bytes = Data(bytes.prefix(complete))
+        let text = String(decoding: bytes, as: UTF8.self)
         if (transcript + text).lowercased().contains("password will echo") { echoesPasswords = true }
         transcript += text
         guard transcript.utf8.count <= 65536 else {
@@ -128,13 +152,28 @@ public final class CLIProcess: @unchecked Sendable {
             if case .connect(_, let vault) = request {
                 switch field {
                 case .otp, .passwordPlusOTP:
-                    let remaining = vault.token.secondsRemaining()
+                    let remaining = manualOTP == nil ? vault.token?.secondsRemaining() ?? 30 : 30
                     if remaining < 5 { delay = remaining + 0.3 }
                 default: break
                 }
             }
             queue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.respond(field) }
         }
+    }
+
+    /// Pipe reads can split a Cyrillic character; returns the length excluding such an unfinished tail.
+    private static func completeUTF8Length(_ data: Data) -> Int {
+        let tail = [UInt8](data.suffix(4))
+        guard let lead = tail.lastIndex(where: { $0 & 0xC0 != 0x80 }) else { return data.count }
+        let expected: Int
+        switch tail[lead] {
+        case 0xC2...0xDF: expected = 2
+        case 0xE0...0xEF: expected = 3
+        case 0xF0...0xF4: expected = 4
+        default: return data.count
+        }
+        let available = tail.count - lead
+        return available < expected ? data.count - available : data.count
     }
 
     private func respond(_ field: LoginConversation.Field) {
@@ -145,8 +184,8 @@ public final class CLIProcess: @unchecked Sendable {
             case .group(let group): value = group
             case .username: value = profile.username
             case .password: value = vault.password
-            case .otp: value = try vault.token.code()
-            case .passwordPlusOTP: value = vault.password + (try vault.token.code())
+            case .otp: value = try otp(vault)
+            case .passwordPlusOTP: value = vault.password + (try otp(vault))
             case .acceptBanner: value = "y"
             }
             if echoesPasswords {
@@ -157,6 +196,7 @@ public final class CLIProcess: @unchecked Sendable {
                 default: break
                 }
             }
+            if field == .otp || field == .passwordPlusOTP { otpMayHaveBeenSent = true }
             try input.fileHandleForWriting.write(contentsOf: Data((value + "\n").utf8))
             switch field {
             case .group: onPhase?(.sentGroup)
@@ -167,6 +207,15 @@ public final class CLIProcess: @unchecked Sendable {
             case .acceptBanner: onPhase?(.acceptedBanner)
             }
         } catch { finish(.failed(.unsupported)) }
+    }
+
+    private func otp(_ vault: VaultEntry) throws -> String {
+        if let manualOTP {
+            self.manualOTP = nil
+            return manualOTP
+        }
+        guard !usesManualOTP, let token = vault.token else { throw KeeperError("Нужен новый OTP.") }
+        return try token.code()
     }
 
     private func removeExpectedEcho(_ data: Data) -> Data {
@@ -189,7 +238,10 @@ public final class CLIProcess: @unchecked Sendable {
     }
 
     private func exited() {
-        guard !finished else { return }
+        if finished {
+            completeAfterExit()
+            return
+        }
         if let failure = CLIText.failure(transcript) {
             finish(.failed(failure))
             return
@@ -199,7 +251,7 @@ public final class CLIProcess: @unchecked Sendable {
         case .connect:
             finish(state == .connected ? .state(.connected) : .failed(.network))
         case .state:
-            finish(state != .unknown ? .state(state) : .failed(.service))
+            finish(state != .unknown ? .state(state) : .failed(.unrecognized))
         case .disconnect:
             finish(process.terminationStatus == 0 ? .state(.disconnected) : .failed(.service))
         }
@@ -208,25 +260,40 @@ public final class CLIProcess: @unchecked Sendable {
     private func finish(_ result: CLIResult) {
         guard !finished else { return }
         finished = true
+        completionResult = result
         if result == .state(.connected) { onPhase?(.connected) } else if case .failed = result { onPhase?(.failed) }
         deadline?.cancel()
         deadline = nil
         output.fileHandleForReading.readabilityHandler = nil
-        process.terminationHandler = nil
         try? input.fileHandleForWriting.close()
         if process.isRunning {
             process.terminate()
-            let child = process
-            queue.asyncAfter(deadline: .now() + 2) {
-                if child.isRunning { _ = Darwin.kill(child.processIdentifier, SIGKILL) }
+            let escalation = DispatchWorkItem { [weak self] in
+                guard let self, self.process.isRunning else { return }
+                _ = Darwin.kill(self.process.processIdentifier, SIGKILL)
             }
+            killDeadline = escalation
+            queue.asyncAfter(deadline: .now() + 2, execute: escalation)
         }
         // No raw transcript survives completion, including echoed responses.
         transcript = ""
+        manualOTP = nil
+        request = .state
         conversation = nil
         pendingEcho = nil
         echoBuffer = Data()
-        continuation?.resume(returning: result)
+        partialCharacter = Data()
+        completeAfterExit()
+    }
+
+    private func completeAfterExit() {
+        guard !process.isRunning, let completionResult else { return }
+        // Releasing the caller earlier would let a new CLI race the old process for Cisco control.
+        process.terminationHandler = nil
+        killDeadline?.cancel()
+        killDeadline = nil
+        self.completionResult = nil
+        continuation?.resume(returning: completionResult)
         continuation = nil
     }
 }

@@ -7,6 +7,7 @@ import VPNCore
 struct SettingsView: View {
     @ObservedObject var model: KeeperModel
     @State private var resetting = false
+    @State private var deletingTOTP = false
     @State private var dropTargeted = false
     @FocusState private var passwordFocused: Bool
     @State private var passwordKeyboardUnavailable = false
@@ -88,6 +89,20 @@ struct SettingsView: View {
 
                     GroupBox {
                         VStack(alignment: .leading, spacing: 12) {
+                            Picker("Режим OTP", selection: $model.otpMode) {
+                                ForEach(OTPMode.allCases) { mode in Text(mode.title).tag(mode) }
+                            }
+                            if model.otpMode == .manual {
+                                SecureField("Текущий OTP для подключения с Mac", text: $model.otpDraft)
+                                Text("При каждом подключении нужен новый код. Автопереподключение выключено.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Text(
+                                "В QR-режиме постоянный TOTP-секрет и пароль хранятся на одном Mac: доступ к нему позволяет войти без телефона."
+                            )
+                            .font(.caption).foregroundStyle(.orange)
+                            Button("Удалить сохранённый TOTP-секрет…", role: .destructive) { deletingTOTP = true }
+                                .disabled(model.busy)
                             HStack(spacing: 12) {
                                 Image(systemName: "qrcode").font(.system(size: 30)).foregroundStyle(.teal)
                                 VStack(alignment: .leading, spacing: 4) {
@@ -114,6 +129,22 @@ struct SettingsView: View {
                         RoundedRectangle(cornerRadius: 8).stroke(dropTargeted ? Color.teal : Color.clear, lineWidth: 2)
                     )
                     .onDrop(of: [UTType.fileURL], isTargeted: $dropTargeted, perform: drop)
+
+                    GroupBox {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Toggle("Включить Telegram (личный чат)", isOn: $model.telegramEnabled)
+                            TextField("Разрешённый Telegram user ID", text: $model.telegramUserDraft)
+                            SecureField("Токен бота · пустое поле сохраняет прежний", text: $model.telegramTokenDraft)
+                            Button("Сохранить Telegram") { model.saveTelegram() }.disabled(model.busy)
+                            Text(model.telegramNotice).font(.caption).foregroundStyle(.secondary)
+                            Text(
+                                "Токен хранится в Связке ключей. Откройте чат с ботом и отправьте /start. Статус показывает общее состояние Cisco и время последней проверки."
+                            )
+                            .font(.caption).foregroundStyle(.secondary)
+                        }.textFieldStyle(.roundedBorder).padding(12)
+                    } label: {
+                        Label("Telegram", systemImage: "paperplane").font(.headline)
+                    }
 
                     GroupBox {
                         VStack(alignment: .leading, spacing: 12) {
@@ -189,6 +220,12 @@ struct SettingsView: View {
         .sheet(item: $model.importPreview) { preview in
             AccountImportView(preview: preview, confirm: model.confirmImport, cancel: model.cancelImport)
                 .interactiveDismissDisabled()
+        }
+        .confirmationDialog("Удалить только TOTP-секрет?", isPresented: $deletingTOTP) {
+            Button("Удалить TOTP-секрет", role: .destructive) { model.deleteTOTP() }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Профиль и пароль сохранятся. Будет включён ручной ввод OTP.")
         }
         .confirmationDialog("Удалить профиль, пароль и секрет TOTP?", isPresented: $resetting) {
             Button("Удалить профиль и секреты", role: .destructive) { model.reset() }

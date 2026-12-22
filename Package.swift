@@ -9,5 +9,6 @@ let package = Package(
         .target(name: "VPNCore"),
         .executableTarget(name: "VPNKeeper", dependencies: ["VPNCore"]),
         .testTarget(name: "VPNCoreTests", dependencies: ["VPNCore"]),
+        .testTarget(name: "VPNKeeperTests", dependencies: ["VPNKeeper", "VPNCore"]),
     ]
 )

@@ -57,7 +57,9 @@ enum CommandInterface {
             if profile?.group.isEmpty ?? true { missing.append("group") }
             if profile?.username.isEmpty ?? true { missing.append("username") }
             if entry?.password.isEmpty ?? true { missing.append("password") }
-            if entry?.token == nil { missing.append("qr") }
+            if defaults.string(forKey: "otpMode") == OTPMode.automatic.rawValue, entry?.token == nil {
+                missing.append("qr")
+            }
             try output([
                 "missing": missing, "autoReconnect": defaults.bool(forKey: "keepConnected"),
                 "automaticBlocked": defaults.bool(forKey: "automaticBlocked"),

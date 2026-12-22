@@ -13,7 +13,7 @@ struct TOTPTests {
                 .utf8)
         let entry = try JSONDecoder().decode(VaultEntry.self, from: legacy)
         checkEqual(entry.password, "synthetic-password")
-        checkEqual(try entry.token.code(at: Date(timeIntervalSince1970: 59)), "287082")
+        checkEqual(try entry.token?.code(at: Date(timeIntervalSince1970: 59)), "287082")
         let saved = try JSONSerialization.jsonObject(with: JSONEncoder().encode(entry)) as? [String: Any]
         checkEqual((saved?["token"] as? [String: Any])?["algorithm"] as? String, "SHA1")
     }

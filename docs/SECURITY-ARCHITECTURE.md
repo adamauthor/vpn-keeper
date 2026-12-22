@@ -16,7 +16,9 @@ flowchart LR
 
 | Data | Location |
 |---|---|
-| Regular VPN password and one TOTP seed | Generic-password Keychain item, service `kz.local.VPNKeeper.credentials`, account `default-profile` |
+| Regular VPN password and optional TOTP seed | Generic-password Keychain item, service `kz.local.VPNKeeper.credentials`, account `default-profile` |
+| Telegram bot token | Separate Keychain account `telegram-bot`, same service and device-only protection |
+| Allowed Telegram user ID and status message ID | App preferences, no token or OTP |
 | Server, group, username, authentication mode, preferences | App preferences, domain `kz.local.VPNKeeper` |
 | Runtime status, timestamps, phase names, failure categories | App preferences; no credential values or raw Cisco transcript |
 | Original QR image | Its original user-selected location; not copied or deleted |
@@ -53,3 +55,11 @@ This design reduces accidental disclosure in arguments, files, and diagnostics. 
 Use only an authorized VPN profile, a trustworthy Cisco installation, and an unlocked user session. Do not add support that bypasses certificate validation, broadens Keychain access to all applications, or exposes seeds in command output.
 
 See [SECURITY.md](../SECURITY.md) for private reporting.
+
+## Telegram boundary
+
+Manual OTP is the default. Outgoing HTTPS long polling accepts commands only from the allowed user ID in a private chat. The status message ID is persisted; transient API errors never create replacement status messages. Last successful Cisco state-check time remains unchanged on failures or sleep.
+
+An OTP must reply to the active two-minute prompt. Incoming text from the authorized private chat is deleted before validation; deletion failure cancels the attempt. Disconnect, mode changes, network loss, sleep and session lock invalidate the pending prompt. Manual codes are kept only for one attempt and never used in automatic retries. Transport errors are replaced with fixed messages because URLSession errors may contain the bot-token URL. Telegram receives the OTP: deletion is best effort and cannot remove notification copies or guarantee erasure on Telegram infrastructure.
+
+The first status creation has a non-secret attempt UUID persisted before transmission. Ambiguous failures do not trigger another send, including after restart. An authorized callback carrying that attempt UUID recovers the created message ID; queued callbacks recover only the ID and never replay commands. Explicit client rejections can clear the attempt because they confirm no message was created. A missing message after an ambiguous failure requires the owner to explicitly start a new attempt by saving the token again.

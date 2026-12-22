@@ -68,19 +68,22 @@ public struct VPNProfile: Codable, Equatable {
 
 public struct VaultEntry: Codable {
     public var password: String
-    public var token: TOTPToken
-    public init(password: String, token: TOTPToken) {
+    public var token: TOTPToken?
+    public init(password: String, token: TOTPToken? = nil) {
         self.password = password
         self.token = token
     }
-    public func validate(for profile: VPNProfile) throws {
+    public func validate(for profile: VPNProfile, requiresToken: Bool = true) throws {
         guard password.utf8.count <= 4096,
             !password.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
             profile.authMode == .otpOnly || !password.isEmpty
         else {
             throw KeeperError("Введите пароль без управляющих символов.")
         }
-        _ = try token.code()
+        if requiresToken {
+            guard let token else { throw KeeperError("Добавьте QR настройки TOTP.") }
+            _ = try token.code()
+        }
     }
 }
 
